@@ -34,7 +34,7 @@
                 <h1 class="text-2xl font-bold tracking-wide flex items-center gap-2">
                     <span>🧾</span> ระบบสรุปใบเสร็จทุกประเภทเพื่อเบิกจ่ายเงิน
                 </h1>
-                <p class="text-indigo-100 text-sm mt-1">สแกนใบเสร็จ (ค่าทางด่วน, น้ำมัน, อาหาร, ซื้อสินค้า, ค่าบริการ) อัตโนมัติด้วย AI (Gemini Flash Lite 3.5)</p>
+                <p class="text-indigo-100 text-sm mt-1">สแกนใบเสร็จ (ค่าทางด่วน, น้ำมัน, อาหาร, ซื้อสินค้า, ค่าบริการ) อัตโนมัติด้วย AI (Gemini Helium)</p>
             </div>
             <div class="flex items-center bg-indigo-800 px-4 py-2 rounded-lg border border-indigo-600 w-full md:w-auto">
                 <label for="apiKey" class="text-xs font-semibold text-indigo-200 mr-2 whitespace-nowrap">API Key:</label>
@@ -67,10 +67,19 @@
                     </label>
                 </div>
 
-                <!-- Process Button -->
+                <!-- Process Button & Batch Size Control -->
                 <div class="w-full md:w-auto flex flex-col gap-2">
+                    <div class="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
+                        <label for="batchSizeSelect" class="text-xs font-medium text-slate-600 whitespace-nowrap">ส่งรูป/ครั้ง:</label>
+                        <select id="batchSizeSelect" class="text-xs font-semibold text-indigo-700 bg-transparent focus:outline-none cursor-pointer">
+                            <option value="5">5 รูป / 1 API</option>
+                            <option value="10" selected>10 รูป / 1 API (แนะนำ)</option>
+                            <option value="20">20 รูป / 1 API</option>
+                            <option value="0">ทั้งหมดในครั้งเดียว</option>
+                        </select>
+                    </div>
                     <button id="processBtn" onclick="processImages()" 
-                            class="w-full md:w-48 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-3 px-6 rounded-lg shadow transition-all flex items-center justify-center gap-2 disabled:bg-slate-300 disabled:cursor-not-allowed">
+                            class="w-full md:w-52 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-3 px-6 rounded-lg shadow transition-all flex items-center justify-center gap-2 disabled:bg-slate-300 disabled:cursor-not-allowed">
                         <span>✨</span> ประมวลผลด้วย AI
                     </button>
                     <span id="fileCountText" class="text-xs text-center text-slate-500">ยังไม่ได้เลือกไฟล์</span>
@@ -395,11 +404,20 @@
             if (savedKey) {
                 document.getElementById('apiKey').value = savedKey;
             }
+            const savedBatchSize = localStorage.getItem('gemini_batch_size');
+            const batchSelect = document.getElementById('batchSizeSelect');
+            if (savedBatchSize !== null && batchSelect) {
+                batchSelect.value = savedBatchSize;
+            }
             await refreshSavedMonthsDropdown();
         });
 
         document.getElementById('apiKey').addEventListener('input', (e) => {
             localStorage.setItem('gemini_api_key', e.target.value.trim());
+        });
+
+        document.getElementById('batchSizeSelect').addEventListener('change', (e) => {
+            localStorage.setItem('gemini_batch_size', e.target.value);
         });
 
         // Refresh Monthly Dropdown List from IndexedDB
@@ -736,7 +754,38 @@
             });
         }
 
-        // Process Compressed Images using Gemini Flash Lite 3.5 API
+        // Split images into batches by count and payload size (~15 MB base64 cap) to minimize RPM safely
+        function buildImageBatches(images, maxImagesPerBatch, maxBase64Bytes = 15 * 1024 * 1024) {
+            const limit = maxImagesPerBatch > 0 ? maxImagesPerBatch : images.length;
+            const batches = [];
+            let currentBatch = [];
+            let currentBytes = 0;
+
+            for (const imgObj of images) {
+                const pureBase64 = (imgObj.data || '').split(',')[1] || '';
+                const imgBytes = pureBase64.length;
+
+                if (
+                    currentBatch.length > 0 &&
+                    (currentBatch.length >= limit || currentBytes + imgBytes > maxBase64Bytes)
+                ) {
+                    batches.push(currentBatch);
+                    currentBatch = [];
+                    currentBytes = 0;
+                }
+
+                currentBatch.push(imgObj);
+                currentBytes += imgBytes;
+            }
+
+            if (currentBatch.length > 0) {
+                batches.push(currentBatch);
+            }
+
+            return batches;
+        }
+
+        // Process Compressed Images in Batches using Gemini Helium API
         async function processImages() {
             const apiKey = document.getElementById('apiKey').value.trim();
             if (!apiKey) {
@@ -756,12 +805,20 @@
             statusAlert.classList.remove('hidden');
             processBtn.disabled = true;
 
-            // Strict Model specification: Gemini Flash Lite 3.5
-            const MODEL_NAME = 'gemini-3.5-flash-lite';
+            // Model specification: Gemini Helium
+            const MODEL_NAME = 'gemini-helium';
             const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${apiKey}`;
+
+            const selectedBatchSize = parseInt(document.getElementById('batchSizeSelect')?.value ?? '10', 10);
+            const batches = buildImageBatches(uploadedImagesBase64, isNaN(selectedBatchSize) ? 10 : selectedBatchSize);
 
             const promptText = `
 คุณเป็นระบบผู้เชี่ยวชาญระดับสูงในการอ่านและสกัดข้อมูลจากใบเสร็จ/สลิป/ตั๋วทางด่วนทุกรูปแบบ (OCR & Receipt Parser)
+
+*** กฎการอ่านหลายรูปภาพพร้อมกัน (Multi-Image Batch Processing) ***
+- ในคำขอนี้มีรูปภาพส่งเข้ามาหลายรูป โดยก่อนแต่ละรูปจะมีป้ายกำกับระบุหมายเลขรูป เช่น "=== รูปที่ 1 (ไฟล์: ...) ===", "=== รูปที่ 2 (ไฟล์: ...) ==="
+- ให้ตรวจสอบและสกัดข้อมูลใบเสร็จจาก **ทุกรูปภาพ** ที่แนบมา ห้ามข้ามรูปใดรูปหนึ่งเด็ดขาด
+- ทุกรายการใน JSON Array ต้องระบุฟิลด์ "image_index" เป็นตัวเลขจำนวนเต็มให้ตรงกับหมายเลข "รูปที่ X" ที่พบใบเสร็จนั้นเสมอ
 
 *** กฎสำคัญที่สุด: ตรวจจับใบเสร็จทุกใบในภาพ (Multi-Receipt Grid Scanning) ***
 - 1 รูปภาพอาจประกอบด้วยใบเสร็จหลายใบวางรวมกัน (เช่น สลิปกระดาษความร้อน EXAT, สลิปกรมทางหลวง M7/มอเตอร์เวย์, ตั๋วทางด่วนสีน้ำเงิน กทพ. หลายใบ)
@@ -803,6 +860,7 @@
 ตอบกลับเป็น JSON Array โครงสร้างดังนี้เท่านั้น:
 [
   {
+    "image_index": 1,
     "date": "2026-08-05",
     "category": "ค่าทางด่วน",
     "merchant": "การทางพิเศษแห่งประเทศไทย (ด่านดินแดง 1)",
@@ -812,68 +870,102 @@
   }
 ]
 หมายเหตุ:
+- image_index ต้องเป็นตัวเลขจำนวนเต็มตรงกับหมายเลขรูปที่พบใบเสร็จนั้น
 - vat และ amount ให้ใส่เฉพาะตัวเลข (ไม่มี VAT ให้ใส่ 0.00)
 - ตอบกลับเฉพาะโครงสร้าง JSON เท่านั้น ห้ามใส่ข้อความเกริ่นนำหรือ Markdown อื่น
             `.trim();
 
-            for (let i = 0; i < uploadedImagesBase64.length; i++) {
-                const imgObj = uploadedImagesBase64[i];
-                const imageIndexNumber = imgObj.index;
-                statusMessage.innerText = `กำลังประมวลผลรูปที่ ${imageIndexNumber} จาก ${uploadedImagesBase64.length}... (${imgObj.name} - ${imgObj.sizeKB} KB)`;
+            try {
+                for (let b = 0; b < batches.length; b++) {
+                    const batch = batches[b];
+                    const firstIdx = batch[0].index;
+                    const lastIdx = batch[batch.length - 1].index;
+                    const rangeLabel = firstIdx === lastIdx ? `รูปที่ ${firstIdx}` : `รูปที่ ${firstIdx}–${lastIdx}`;
 
-                try {
-                    const pureBase64 = imgObj.data.split(',')[1];
-                    
-                    const requestBody = {
-                        contents: [
-                            {
-                                parts: [
-                                    { text: promptText },
-                                    {
-                                        inline_data: {
-                                            mime_type: imgObj.type || "image/jpeg",
-                                            data: pureBase64
-                                        }
-                                    }
-                                ]
-                            }
-                        ],
-                        generationConfig: {
-                            response_mime_type: "application/json"
+                    statusMessage.innerText = `กำลังประมวลผลชุดที่ ${b + 1}/${batches.length} (${rangeLabel} จากทั้งหมด ${uploadedImagesBase64.length} รูป) ด้วย Gemini Helium...`;
+
+                    try {
+                        const parts = [{ text: promptText }];
+                        const batchMap = new Map();
+
+                        for (const imgObj of batch) {
+                            batchMap.set(imgObj.index, imgObj);
+                            const pureBase64 = imgObj.data.split(',')[1];
+                            parts.push({ text: `=== รูปที่ ${imgObj.index} (ไฟล์: ${imgObj.name}) ===` });
+                            parts.push({
+                                inline_data: {
+                                    mime_type: imgObj.type || "image/jpeg",
+                                    data: pureBase64
+                                }
+                            });
                         }
-                    };
 
-                    const response = await fetch(API_URL, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(requestBody)
-                    });
+                        const requestBody = {
+                            contents: [
+                                {
+                                    parts: parts
+                                }
+                            ],
+                            generationConfig: {
+                                response_mime_type: "application/json",
+                                response_schema: {
+                                    type: "ARRAY",
+                                    items: {
+                                        type: "OBJECT",
+                                        properties: {
+                                            image_index: { type: "INTEGER" },
+                                            date: { type: "STRING" },
+                                            category: { type: "STRING" },
+                                            merchant: { type: "STRING" },
+                                            receipt_no: { type: "STRING" },
+                                            vat: { type: "NUMBER" },
+                                            amount: { type: "NUMBER" }
+                                        },
+                                        required: ["image_index", "date", "category", "merchant", "receipt_no", "vat", "amount"]
+                                    }
+                                }
+                            }
+                        };
 
-                    if (!response.ok) {
-                        const errData = await response.json();
-                        throw new Error(errData.error?.message || `HTTP error! status: ${response.status}`);
+                        const response = await fetch(API_URL, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(requestBody)
+                        });
+
+                        if (!response.ok) {
+                            const errData = await response.json().catch(() => ({}));
+                            throw new Error(errData.error?.message || `HTTP error! status: ${response.status}`);
+                        }
+
+                        const result = await response.json();
+                        const responseParts = result.candidates?.[0]?.content?.parts || [];
+                        const textPart = responseParts.find(p => p.text && !p.thought) || responseParts.find(p => p.text);
+                        const rawText = textPart?.text;
+
+                        if (rawText) {
+                            const cleanJson = rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
+                            const parsedData = JSON.parse(cleanJson);
+                            const items = Array.isArray(parsedData) ? parsedData : [parsedData];
+                            items.forEach(item => {
+                                const parsedImgIdx = parseInt(item.image_index, 10);
+                                const matchedImg = batchMap.get(parsedImgIdx) || batch[0];
+                                addRow(item, matchedImg.index, matchedImg.name);
+                            });
+                        }
+
+                    } catch (error) {
+                        console.error(`Error processing batch ${b + 1} (${rangeLabel}):`, error);
+                        alert(`เกิดข้อผิดพลาดในการประมวลผลชุดที่ ${b + 1} (${rangeLabel}): ${error.message}`);
                     }
-
-                    const result = await response.json();
-                    const textResponse = result.candidates?.[0]?.content?.parts?.[0]?.text;
-
-                    if (textResponse) {
-                        const parsedData = JSON.parse(textResponse);
-                        const items = Array.isArray(parsedData) ? parsedData : [parsedData];
-                        items.forEach(item => addRow(item, imageIndexNumber, imgObj.name));
-                    }
-
-                } catch (error) {
-                    console.error('Error processing image:', error);
-                    alert(`เกิดข้อผิดพลาดในการประมวลผลรูป ${imgObj.name}: ${error.message}`);
                 }
+
+                // Default Sort: Sort by Image Number (รูปที่ 1 -> รูปที่ N)
+                sortByImg(true);
+            } finally {
+                statusAlert.classList.add('hidden');
+                processBtn.disabled = false;
             }
-
-            // Default Sort: Sort by Image Number (รูปที่ 1 -> รูปที่ N)
-            sortByImg(true);
-
-            statusAlert.classList.add('hidden');
-            processBtn.disabled = false;
         }
 
         // Categories List
